@@ -685,6 +685,32 @@ await sleep(600);
 check("close: finished answer is retrievable after returning", await ev(`document.getElementById("chat").innerText.includes("slow work finished")`));
 await shot("18-survived.png");
 
+// an immediate first close must submit the prompt before any job event arrives
+await ev(`window.__newChat()`);
+await sleep(300);
+await ev(`window.__pickModel("|slow-6")`);
+const firstCloseSid = await ev(`state.sessionId`);
+await ev(`window.__send("keep running on the very first close")`);
+await send("Page.reload");
+check("first close: app boots after immediate reload", await until(`!document.getElementById("app").classList.contains("hidden")`, 15000));
+await ev(HELPERS);
+await sleep(800);
+check("first close: prompt reaches the server without waiting for a job event", await until(`(async () => {
+  const jobs = await window.__jobs();
+  return jobs.some(j => j.session_id === ${JSON.stringify(firstCloseSid)});
+})()`, 8000), firstCloseSid);
+const firstCloseJob = await ev(`(async () => {
+  const jobs = await window.__jobs();
+  const job = jobs.find(j => j.session_id === ${JSON.stringify(firstCloseSid)});
+  return job ? job.id : null;
+})()`);
+check("first close: unpushed job completes server-side", await until(`(async () => {
+  const j = (await window.__jobs()).find(x => x.id === ${JSON.stringify(String(firstCloseJob))});
+  return j && j.status === "done";
+})()`, 20000), String(firstCloseJob));
+await ev(`window.__idle()`);
+check("first close: finished answer is retrievable", await ev(`document.getElementById("chat").innerText.includes("slow work finished")`));
+
 // backgrounding (mobile tab switch / bfcache) also keeps the job running
 await ev(`window.__newChat()`);
 await sleep(300);
@@ -702,6 +728,68 @@ check("background: pagehide keeps the job running", await until(`(async () => {
 })()`, 5000));
 await ev(`document.getElementById("send-btn").click()`);
 await until(`!state.busy`, 8000);
+
+// hiding before the first job event must not cancel the pending submission
+await ev(`window.__newChat()`);
+await sleep(300);
+await ev(`window.__pickModel("|slow-6")`);
+await ev(`(() => {
+  const nativeFetch = window.fetch.bind(window);
+  window.__nativeFetch = nativeFetch;
+  window.__holdChat = true;
+  window.fetch = (...args) => {
+    if (args[0] === "/api/chat" && window.__holdChat) {
+      window.__chatKeepalive = !!args[1]?.keepalive;
+      return new Promise((resolve, reject) => {
+        window.__releaseChat = () => nativeFetch(...args).then(resolve, reject);
+      });
+    }
+    return nativeFetch(...args);
+  };
+  window.__type("keep running when hidden before the job event");
+  document.getElementById("send-btn").click();
+  return true;
+})()`);
+check("early hide: submission is pending without a job id",
+  await until(`state.busy && !state.jobId && !!window.__releaseChat`, 3000));
+await ev(`(() => {
+  Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+  document.dispatchEvent(new Event("visibilitychange"));
+  return true;
+})()`);
+const earlyHide = await ev(`JSON.stringify({
+  detached: state.detached,
+  busy: state.busy,
+  aborted: !state.ctrl || state.ctrl.signal.aborted,
+  keepalive: window.__chatKeepalive
+})`);
+const earlyHideO = JSON.parse(earlyHide);
+check("early hide: pending request is detached without being aborted",
+  earlyHideO.detached && !earlyHideO.busy && !earlyHideO.aborted, earlyHide);
+check("early hide: submission can survive a first window close", earlyHideO.keepalive === true, earlyHide);
+await ev(`(() => {
+  window.__holdChat = false;
+  window.__releaseChat();
+  return true;
+})()`);
+check("early hide: server receives the prompt and returns a job id",
+  await until(`!!state.jobId`, 8000), await ev(`String(state.jobId)`));
+const earlyJob = await ev(`state.jobId`);
+await ev(`(() => {
+  window.fetch = window.__nativeFetch;
+  delete window.__nativeFetch;
+  delete window.__releaseChat;
+  delete window.__holdChat;
+  delete window.__chatKeepalive;
+  delete document.visibilityState;
+  document.dispatchEvent(new Event("visibilitychange"));
+  return true;
+})()`);
+check("early hide: detached job still completes on the server", await until(`(async () => {
+  const j = (await window.__jobs()).find(x => x.id === ${JSON.stringify(String(earlyJob))});
+  return j && j.status === "done";
+})()`, 20000), String(earlyJob));
+await ev(`window.__idle()`);
 
 // explicit push detaches the UI and the job still survives a reload
 await ev(`window.__newChat()`);

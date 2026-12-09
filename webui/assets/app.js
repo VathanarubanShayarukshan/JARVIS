@@ -1216,7 +1216,7 @@ function setBusyUI(busy) {
 }
 
 function clearRunState() {
-  if (state.ctrl) state.ctrl.abort();
+  if (state.ctrl && state.jobId) state.ctrl.abort();
   state.ctrl = null;
   stopBgWatch();
   state.jobId = null;
@@ -1251,13 +1251,27 @@ function updateBanner() {
 }
 
 function pushToBackground() {
-  if (!state.busy || !state.jobId) return false;
+  if (!state.busy) return false;
+  const ctrl = state.ctrl;
+  const sessionId = state.sessionId;
   state.detached = true;
-  if (state.ctrl) state.ctrl.abort();
   setBusyUI(false);
-  updateBanner();
-  if (uiState.activity) uiState.activity.status("Working in background…");
-  watchJobQuietly(state.jobId);
+  if (uiState.activity) uiState.activity.status(state.jobId ? "Working in background…" : "Starting in background…");
+  if (state.jobId) {
+    if (ctrl) ctrl.abort();
+    updateBanner();
+    watchJobQuietly(state.jobId);
+    return true;
+  }
+  loadJobs().then(() => {
+    if (state.ctrl !== ctrl || !state.detached || state.busy) return;
+    const job = runningJobFor(sessionId);
+    if (!job) return;
+    state.jobId = job.id;
+    if (ctrl) ctrl.abort();
+    updateBanner();
+    watchJobQuietly(job.id);
+  }).catch(() => {});
   return true;
 }
 
@@ -1316,30 +1330,14 @@ async function watchJobQuietly(jobId) {
 }
 
 function detachQuietly() {
-  if (pushToBackground()) return;
-  if (!state.busy) return;
-  state.detached = true;
-  if (state.ctrl) state.ctrl.abort();
-  state.ctrl = null;
-  setBusyUI(false);
-  loadJobs().then(() => { updateBanner(); renderSessions(); watchJobQuietly(state.jobId); }).catch(() => {});
+  pushToBackground();
 }
 
-$("push-btn").onclick = async () => {
+$("push-btn").onclick = () => {
   if (!state.busy) return;
-  const btn = $("push-btn");
-  if (!state.jobId) {
-    btn.disabled = true;
-    await loadJobs();
-    const job = bgJobFor(state.sessionId);
-    if (job) state.jobId = job.id;
-    btn.disabled = false;
+  if (pushToBackground()) {
+    toast("Task pushed to the background — it keeps running on the server.", { kind: "info" });
   }
-  if (!pushToBackground()) {
-    toast("JARVIS has not reached the server yet — try again in a second.", { kind: "warn" });
-    return;
-  }
-  toast("Task pushed to the background — it keeps running on the server.", { kind: "info" });
 };
 
 $("bg-resume").onclick = () => {
@@ -1397,7 +1395,7 @@ window.addEventListener("pagehide", () => {
   flushPrefs();
 });
 
-async function readSSE(r, asBody) {
+async function readSSE(r, asBody, ctrl) {
   const reader = r.body.getReader();
   const decoder = new TextDecoder();
   let buf = "";
@@ -1413,7 +1411,7 @@ async function readSSE(r, asBody) {
       if (!dataLine) continue;
       let ev;
       try { ev = JSON.parse(dataLine.slice(6)); } catch { continue; }
-      handleEvent(ev, asBody);
+      handleEvent(ev, asBody, ctrl);
     }
   }
 }
@@ -1497,22 +1495,38 @@ async function send() {
   state.ctrl = ctrl;
 
   try {
+    const chatBody = {
+      session_id: state.sessionId,
+      message: userText,
+      provider_id: modelProviderId(),
+      model: modelId(),
+      attachments: attachedPaths,
+    };
+    const keepalive = new TextEncoder().encode(JSON.stringify(chatBody)).length <= 60 * 1024;
     const r = await api("/api/chat", {
       method: "POST",
       signal: ctrl.signal,
-      body: {
-        session_id: state.sessionId,
-        message: userText,
-        provider_id: modelProviderId(),
-        model: modelId(),
-        attachments: attachedPaths,
-      },
+      keepalive,
+      body: chatBody,
     });
     if (!r.ok) {
       const j = await r.json().catch(() => ({}));
       throw new Error(j.detail || "chat failed");
     }
-    await readSSE(r, asBody);
+    if (state.ctrl !== ctrl) {
+      await r.body?.cancel().catch(() => {});
+      return;
+    }
+    const responseJobId = r.headers.get("X-Job-Id");
+    if (responseJobId) state.jobId = responseJobId;
+    if (state.detached && state.jobId) {
+      ctrl.abort();
+      detachedNote(asBody);
+      updateBanner();
+      watchJobQuietly(state.jobId);
+    } else {
+      await readSSE(r, asBody, ctrl);
+    }
   } catch (e) {
     if (ctrl.signal.aborted && state.detached) {
       detachedNote(asBody);
@@ -1583,7 +1597,7 @@ async function resumeJob(jobId) {
       const j = await r.json().catch(() => ({}));
       throw new Error(j.detail || "cannot resume this task");
     }
-    await readSSE(r, asBody);
+    await readSSE(r, asBody, ctrl);
   } catch (e) {
     if (ctrl.signal.aborted && state.detached) {
       detachedNote(asBody);
@@ -1624,11 +1638,18 @@ function submitPrimary() {
   send();
 }
 
-function handleEvent(ev, asBody) {
+function handleEvent(ev, asBody, ctrl) {
+  if (ctrl && state.ctrl !== ctrl) return;
   const a = uiState.activity;
   switch (ev.type) {
     case "job":
       state.jobId = ev.id;
+      if (state.detached) {
+        if (state.ctrl) state.ctrl.abort();
+        setBusyUI(false);
+        updateBanner();
+        watchJobQuietly(ev.id);
+      }
       break;
     case "status":
       a.status(ev.message);

@@ -162,11 +162,9 @@ def main():
     req.add_header("Content-Type", "application/json")
     req.add_header("Authorization", "Bearer " + TOKEN)
     r = urllib.request.urlopen(req, timeout=30)
-    first = r.readline().decode()
-    job_ev = json.loads(first.removeprefix("data: ").strip())
-    assert job_ev["type"] == "job", job_ev
-    job_id = job_ev["id"]
-    r.close()  # simulate push / closing the window
+    job_id = r.headers.get("X-Job-Id")
+    assert job_id, r.headers
+    r.close()  # simulate switching tabs or closing before the first SSE event
     time.sleep(5)
     s, body = call("GET", "/api/jobs", token=TOKEN)
     job = next(j for j in json.loads(body) if j["id"] == job_id)
